@@ -22,6 +22,9 @@ export type BookingSource = z.infer<typeof bookingSource>
 
 export const stayRange = z.object({ from: isoDate, to: isoDate })
 export type StayRange = z.infer<typeof stayRange>
+export const MAX_STAY_NIGHTS = 30
+export const MAX_BOOKING_HORIZON_DAYS = 365
+export const HOLD_TTL_MINUTES = 30
 
 const guestInput = z.object({
   name: z.string().trim().min(1).max(160),
@@ -34,18 +37,71 @@ const guestInput = z.object({
  * It does not enforce checkOut > checkIn, the booking horizon, or the max stay.
  * Add those rules — and return 422, not 500 — before the service touches the DB.
  */
-export const createBookingInput = z.object({
-  roomTypeId: z.number().int().positive(),
-  checkIn: isoDate,
-  checkOut: isoDate,
-  source: bookingSource,
-  hold: z.boolean().default(false),
-  adults: z.number().int().min(1).max(10).default(1),
-  children: z.number().int().min(0).max(10).default(0),
-  notes: z.string().trim().max(2000).optional(),
-  guest: guestInput,
-})
+
+export const createBookingInput = z
+  .object({
+    roomTypeId: z.number().int().positive(),
+    checkIn: isoDate,
+    checkOut: isoDate,
+    source: bookingSource,
+    hold: z.boolean().default(false),
+    adults: z.number().int().min(1).max(10).default(1),
+    children: z.number().int().min(0).max(10).default(0),
+    notes: z.string().trim().max(2000).optional(),
+    guest: guestInput,
+  })
+  .superRefine((input, ctx) => {
+    const today = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date())
+
+    const checkInDay = Date.parse(`${input.checkIn}T00:00:00Z`)
+    const checkOutDay = Date.parse(`${input.checkOut}T00:00:00Z`)
+    const todayDay = Date.parse(`${today}T00:00:00Z`)
+
+    if (input.checkOut <= input.checkIn) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["checkOut"],
+        message: "Check-out must be after check-in",
+      })
+      return
+    }
+
+    if (input.checkIn < today) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["checkIn"],
+        message: "Check-in cannot be in the past",
+      })
+    }
+
+    const nights = (checkOutDay - checkInDay) / 86_400_000
+
+    if (nights > MAX_STAY_NIGHTS) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["checkOut"],
+        message: `Stay cannot exceed ${MAX_STAY_NIGHTS} nights`,
+      })
+    }
+
+    const horizonDays = (checkInDay - todayDay) / 86_400_000
+
+    if (horizonDays > MAX_BOOKING_HORIZON_DAYS) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["checkIn"],
+        message: `Check-in cannot be more than ${MAX_BOOKING_HORIZON_DAYS} days ahead`,
+      })
+    }
+  })
+
 export type CreateBookingInput = z.infer<typeof createBookingInput>
+
 
 export const listBookingsQuery = z.object({
   from: isoDate.optional(),
@@ -115,9 +171,7 @@ export type ChannelEvent = z.infer<typeof channelEvent>
 /* ------------------------------------------------------------------ */
 
 /** Fixed business constants. Do not invent different numbers. */
-export const MAX_STAY_NIGHTS = 30
-export const MAX_BOOKING_HORIZON_DAYS = 365
-export const HOLD_TTL_MINUTES = 30
+
 
 export const bookingActions = ["confirm", "cancel", "check-in", "check-out", "no-show"] as const
 export const bookingAction = z.enum(bookingActions)

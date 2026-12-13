@@ -1,19 +1,34 @@
-import { Body, Controller, Headers, Param, Post } from "@nestjs/common"
-import { DomainError } from "../common/domain-error"
+import {
+  Controller,
+  Headers,
+  Inject,
+  Param,
+  Post,
+  Req,
+} from "@nestjs/common"
+import type { FastifyRequest } from "fastify"
+import { ChannelService } from "./channel.service"
 
 @Controller("webhooks")
 export class ChannelController {
-  /**
-   * Seeded surface gap (TASKS.md #4–#7): channel ingestion is not implemented.
-   * The intern must verify the signature, deduplicate on event_id, apply the
-   * event, and handle events that arrive before the booking they refer to.
-   */
+  constructor(
+  @Inject(ChannelService)
+  private readonly channelService: ChannelService,
+) {}
+
   @Post("channel/:code")
   async inbound(
-    @Param("code") _code: string,
-    @Body() _body: unknown,
-    @Headers() _headers: Record<string, string>,
+    @Param("code") code: string,
+    @Headers("x-channel-timestamp") timestamp: string | undefined,
+    @Headers("x-channel-signature") signature: string | undefined,
+    @Req() request: FastifyRequest & { rawBody?: Buffer },
   ) {
-    throw new DomainError("not_implemented", "Channel ingestion is not implemented yet", 501)
+    this.channelService.verifyWebhook(
+      timestamp,
+      signature,
+      request.rawBody,
+    )
+
+        return this.channelService.receiveEvent(code, request.body)
   }
 }

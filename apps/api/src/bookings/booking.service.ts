@@ -17,6 +17,10 @@ import { occupyingStatuses } from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { DRIZZLE } from "../db.module"
 
+type DbTransaction = Parameters<
+  Parameters<Database["transaction"]>[0]
+>[0]
+
 @Injectable()
 export class BookingService {
   private readonly logger = new Logger(BookingService.name)
@@ -32,66 +36,103 @@ export class BookingService {
    * ---------------------------------------------------------------------
    */
   async createBooking(input: CreateBookingInput) {
-    const property = await this.property()
+  const property = await this.property()
 
-    const channelCode = input.source === "walkin" ? "walkin" : "direct"
-    const channel = await this.channel(channelCode)
-    if (!channel) throw new DomainError("channel_unknown", "Channel not configured", 500)
+  const channelCode = input.source === "walkin" ? "walkin" : "direct"
+  const channel = await this.channel(channelCode)
 
-    // NOTE (defect #14): a guest row is inserted on every request, so the same
-    // person arriving twice becomes two guests.
-    const [guest] = await this.db
-      .insert(guests)
-      .values({
-        name: input.guest.name,
-        email: input.guest.email ?? null,
-        phone: input.guest.phone ?? null,
+  if (!channel) {
+    throw new DomainError("channel_unknown", "Channel not configured", 500)
+  }
+
+  try {
+    const bookingId = await this.db.transaction(async (tx) => {
+      // Lock candidate rooms and check availability inside the transaction.
+      const room = await this.findFreeRoom(
+        tx,
+        property.id,
+        input.roomTypeId,
+        input.checkIn,
+        input.checkOut,
+      )
+
+      if (!room) {
+        throw new DomainError(
+          "room_unavailable",
+          "No room of that category is free for those dates",
+          409,
+        )
+      }
+
+      // Create the guest only after a room has been found.
+      const [guest] = await tx
+        .insert(guests)
+        .values({
+          name: input.guest.name,
+          email: input.guest.email ?? null,
+          phone: input.guest.phone ?? null,
+        })
+        .returning()
+
+      const [type] = await tx
+        .select()
+        .from(roomTypes)
+        .where(eq(roomTypes.id, input.roomTypeId))
+        .limit(1)
+
+      const holdExpiresAt = input.hold
+        ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
+        : null
+
+      const [booking] = await tx
+        .insert(bookings)
+        .values({
+          propertyId: property.id,
+          roomId: room.id,
+          roomTypeId: input.roomTypeId,
+          guestId: guest!.id,
+          channelId: channel.id,
+          checkIn: input.checkIn,
+          checkOut: input.checkOut,
+          status: input.hold ? "hold" : "confirmed",
+          adults: input.adults,
+          children: input.children,
+          rateCents: (type?.baseRateCents ?? 0) * nightsBetween(input.checkIn, input.checkOut),
+          currency: property.currency,
+          holdExpiresAt,
+          notes: input.notes ?? null,
+        })
+        .returning()
+
+      // The booking and its event must be saved atomically.
+      await tx.insert(bookingEvents).values({
+        bookingId: booking!.id,
+        propertyId: property.id,
+        type: "created",
+        actor: input.source === "walkin" ? "front-desk" : "channel",
+        payload: { status: booking!.status, roomId: room.id },
       })
-      .returning()
 
-    const room = await this.findFreeRoom(property.id, input.roomTypeId, input.checkIn, input.checkOut)
-    if (!room) {
-      throw new DomainError("sold_out", "No room of that category is free for those dates", 409)
+      return booking!.id
+    })
+
+    // Read the booking after the transaction commits.
+    return this.getById(bookingId)
+  } catch (error) {
+    // PostgreSQL 23P01 = exclusion constraint violation.
+    const pgError = error as { code?: string }
+
+    if (pgError.code === "23P01") {
+      throw new DomainError(
+        "room_unavailable",
+        "This room is no longer available for those dates",
+        409,
+      )
     }
 
-    const type = await this.db.query.roomTypes.findFirst({
-      where: eq(roomTypes.id, input.roomTypeId),
-    })
-
-    const holdExpiresAt = input.hold
-      ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
-      : null
-
-    const [booking] = await this.db
-      .insert(bookings)
-      .values({
-        propertyId: property.id,
-        roomId: room.id,
-        roomTypeId: input.roomTypeId,
-        guestId: guest!.id,
-        channelId: channel.id,
-        checkIn: input.checkIn,
-        checkOut: input.checkOut,
-        status: input.hold ? "hold" : "confirmed",
-        adults: input.adults,
-        children: input.children,
-        rateCents: (type?.baseRateCents ?? 0) * nightsBetween(input.checkIn, input.checkOut),
-        currency: property.currency,
-        holdExpiresAt,
-        notes: input.notes ?? null,
-      })
-      .returning()
-
-    await this.db.insert(bookingEvents).values({
-      bookingId: booking!.id,
-      propertyId: property.id,
-      type: "created",
-      actor: input.source === "walkin" ? "front-desk" : "channel",
-      payload: { status: booking!.status, roomId: room.id },
-    })
-
-    return this.getById(booking!.id)
+    throw error
   }
+}
 
   async list(filters: { from?: string; to?: string; status?: string }) {
     const where = []
@@ -151,12 +192,13 @@ export class BookingService {
 
   /** Naive: fetch candidates, filter in memory with the (buggy) domain overlaps(). */
   private async findFreeRoom(
-    propertyId: number,
-    roomTypeId: number,
-    checkIn: string,
-    checkOut: string,
-  ) {
-    const candidates = await this.db
+  tx: DbTransaction,
+  propertyId: number,
+  roomTypeId: number,
+  checkIn: string,
+  checkOut: string,
+) {
+    const candidates = await tx
       .select()
       .from(rooms)
       .where(
@@ -166,19 +208,20 @@ export class BookingService {
           eq(rooms.status, "in_service"),
         ),
       )
+      .orderBy(rooms.id)
+      .for("update")
     if (candidates.length === 0) return null
 
     const ids = candidates.map((c) => c.id)
-    const [stays, blocks] = await Promise.all([
-      this.db
-        .select({ roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
-        .from(bookings)
-        .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses))),
-      this.db
-        .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
-        .from(roomBlocks)
-        .where(inArray(roomBlocks.roomId, ids)),
-    ])
+    const stays = await tx
+  .select({ roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
+  .from(bookings)
+  .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses)))
+
+const blocks = await tx
+  .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
+  .from(roomBlocks)
+  .where(inArray(roomBlocks.roomId, ids))
 
     const wanted = { from: checkIn, to: checkOut }
     return (
